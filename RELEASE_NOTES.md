@@ -1,22 +1,37 @@
-### v1.5.1 – Abschluss der UI-Feinarbeiten
-
-- Firefish-Kennzahl „Noch beleihbar“ statt „Frei beleihbar“.
-- Strategische Kollateralauslastung als Balken: hinterlegte BTC / maximal aktiv hinterlegbare BTC; Überschreitungen werden rot und mit dem tatsächlichen Prozentwert angezeigt. Fehlende Daten bzw. ein Limit von 0 BTC werden gesondert behandelt.
-- Fälligkeit aktiver Bitcoin-besicherter Kredite als `YYYY-MM-DD (x Tage)`; reine Kalenderinformation ohne Warnungen oder zeitliche Risikoüberwachung.
-
 # Release Notes
 
-## v1.5.1 (in Entwicklung – geplante Erweiterung)
+## v1.5.1
 
 ### Strategische BTC-Kollateralreserve
 
-- Neuer Firefish-Parameter **„Reserve BTC (%)“**: Anteil des gesamten BTC-Bestands, der **innerhalb** der maximalen Kollateralquote geschützt und nicht für neue Kredite berücksichtigt wird.
-- **Default 0 %** für unveränderte Berechnung nach dem Update; **5 %** als optionaler strategischer Orientierungswert.
-- Die zusätzlich aufnehmbare Kreditliquidität berücksichtigt freie BTC nach Abzug der Reserve, bereits hinterlegte Sicherheiten und die geltenden Firefish-Limits.
+- Neuer Firefish-Parameter **Reserve BTC (%)** als geschützter Anteil des gesamten BTC-Bestands innerhalb der maximalen Kollateralquote.
+- Standardwert 0 % für unveränderte Reserve-Einstellung nach dem Update.
+- Zusätzlich nutzbares Kollateral berücksichtigt die Reserve und bereits hinterlegte BTC.
+- Strategischer LTV bleibt auf die gesamte strategische BTC-Zuteilung bezogen.
 
-**Wichtiger Migrationshinweis:** Sobald eine Reserve größer als 0 % eingestellt wird, reduziert sich das aktiv nutzbare Kollateral. Dadurch kann das bisherige strategische Limit überschritten werden. **Gegebenenfalls muss die maximale Firefish-Kollateralquote angehoben werden**, um bestehende Sicherheiten und die Reserve abzudecken. Bestehende Kredite und Sicherheiten werden nicht automatisch verändert.
+### Kredit- und Kollateralverwaltung
 
-Diese Punkte sind für v1.5.1 vorgesehen und noch nicht als veröffentlichte Funktion dokumentiert.
+- Erweiterte Erfassung von BTC-Kollateral bei manuell angelegten Firefish-Krediten.
+- Ist-LTV je aktivem Firefish-Kredit auf Basis der effektiven Kreditschuld und des tatsächlichen Kollateralwerts.
+- Aggregierter Ist-LTV über aktive Firefish-Kredite.
+- Fehlende Kollateraldaten werden ausdrücklich gekennzeichnet und nicht als freie Kreditkapazität interpretiert.
+- Anzeige der Fälligkeit aktiver Kredite mit verbleibenden Kalendertagen.
+
+### Firefish-Dashboard
+
+- Anzeige von zugeteiltem, reserviertem, maximal aktiv hinterlegbarem und tatsächlich hinterlegtem BTC-Kollateral.
+- Kennzahl **Noch beleihbar** für zusätzlich nutzbare BTC.
+- Strategische Kollateralauslastung als Balken mit gesonderter Darstellung von Limitüberschreitungen.
+- Potenzielle neue Kreditaufnahme und optionale Berücksichtigung der Kreditliquidität in der Gesamtreichweite.
+- Weiterführender Link zum Freiheitskapital-Leitartikel über Bitcoin-besicherte Kredite.
+
+### Migration und Kompatibilität
+
+- Bei Reserve 0 % bleibt die zusätzliche Reservebeschränkung deaktiviert.
+- Eine Reserve größer 0 % reduziert das maximal aktiv nutzbare Kollateral.
+- Bestehende Sicherheiten können dadurch das strategische Kollaterallimit überschreiten.
+- Bestehende Kredite und Sicherheiten werden nicht automatisch verändert.
+- Die Kreditfälligkeit dient ausschließlich der Information; es erfolgt keine automatische Risikoüberwachung.
 
 ## v1.5.0
 
