@@ -854,3 +854,21 @@ footer{flex-direction:column}
 .footer-version{
   white-space:nowrap;
 }
+
+/* SLM 1.5.1: Firefish loan-level metrics */
+.credit-metrics { display:flex; flex-wrap:wrap; gap:4px 14px; margin-top:6px; font-size:12px; color:var(--muted, #9ba7b4); }
+.credit-metrics strong { color:var(--text, #e9eef3); font-weight:600; }
+
+/* SLM 1.5.1: Bitcoin reference quotes */
+.btc-quote { display:flex; flex-wrap:wrap; gap:10px 22px; align-items:center; padding:10px 0; }
+.btc-quote span { font-size:0.94rem; }
+.btc-quote strong { margin-left:6px; }
+.btc-quote small { opacity:0.7; }
+
+/* SLM v1.5.1: accessible Firefish summary and article link */
+.credit-summary-highlight .collateral-limit-warning,
+.credit-summary-highlight .collateral-limit-warning strong { color:var(--danger);font-weight:750; }
+.credit-summary-highlight .firefish-article-link { color:#ffbe70;text-decoration:underline;text-underline-offset:3px; }
+.credit-summary-highlight .firefish-article-link:hover,
+.credit-summary-highlight .firefish-article-link:focus-visible { color:#ffe0b4;text-decoration-thickness:2px; }
+.credit-summary-highlight .firefish-article-link:focus-visible { outline:2px solid #ffe0b4;outline-offset:3px;border-radius:2px; }

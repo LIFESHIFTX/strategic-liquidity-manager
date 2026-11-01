@@ -111,6 +111,7 @@ function isFreshDefaultProfileStore(value) {
     Array.isArray(p.futures || []) && (p.futures || []).length === 0 &&
     Array.isArray(p.credits || []) && (p.credits || []).length === 0 &&
     Number(settings.firefishBorrowPercent || 0) === 0 &&
+    Number(settings.firefishReservePercent || 0) === 0 &&
     Number(settings.firefishTargetLtv ?? 30) === 30
   );
 }
@@ -194,7 +195,7 @@ function defaultProfile(id = "main", name = "Main") {
     assignments: {},
     futures: [],
     credits: [],
-    settings: { firefishBorrowPercent: 0, firefishTargetLtv: 30, monthlyNeed: 0, targetMonths: 0, pot2Multiplier: 2 }
+    settings: { firefishBorrowPercent: 0, firefishReservePercent: 0, firefishTargetLtv: 30, monthlyNeed: 0, targetMonths: 0, pot2Multiplier: 2 }
   };
 }
 
@@ -221,6 +222,7 @@ function normalizeProfile(profile, id = "main", name = "Main") {
     settings: {
       ...(source.settings && typeof source.settings === "object" && !Array.isArray(source.settings) ? source.settings : {}),
       firefishBorrowPercent: Math.min(100, Math.abs(safeNumber(source.settings?.firefishBorrowPercent))),
+      firefishReservePercent: Math.min(100, Math.abs(safeNumber(source.settings?.firefishReservePercent)), Math.min(100, Math.abs(safeNumber(source.settings?.firefishBorrowPercent)))),
       firefishTargetLtv: source.settings?.firefishTargetLtv == null
         ? 30
         : Math.min(50, Math.abs(safeNumber(source.settings.firefishTargetLtv))),
@@ -739,6 +741,9 @@ app.get("/api/dashboard", async (req, res, next) => {
       const futuresExposure = futures.reduce((sum, f) => sum + Math.abs(f.exposureEur ?? 0), 0);
       const futuresPnl = futures.reduce((sum, f) => sum + (f.pnlEur ?? 0), 0);
       const futuresEffectiveLeverage = futuresEquity > 0 ? futuresExposure / futuresEquity : 0;
+      for (const credit of credits) {
+        if (credit.type === "firefish") credit.effectiveDebtEur = effectiveFirefishDebt(credit);
+      }
       const revolvingCredits = credits.filter(c => c.type === "revolving");
       const firefishCredits = credits.filter(c => c.type === "firefish");
       const creditsUsed = revolvingCredits.reduce((sum, c) => sum + (c.activeAmountEur ?? 0), 0);
@@ -750,6 +755,7 @@ app.get("/api/dashboard", async (req, res, next) => {
         .filter(c => String(c.status || "").toUpperCase() === "PLANNED")
         .reduce((sum, c) => sum + (c.activeAmountEur ?? 0), 0);
       const firefishBorrowPercent = Math.min(100, Math.abs(safeNumber(state.settings?.firefishBorrowPercent)));
+    const firefishReservePercent = Math.min(firefishBorrowPercent, Math.max(0, safeNumber(state.settings?.firefishReservePercent)));
       const firefishTargetLtv = state.settings?.firefishTargetLtv == null
         ? 30
         : Math.min(50, Math.abs(safeNumber(state.settings.firefishTargetLtv)));
@@ -774,7 +780,7 @@ app.get("/api/dashboard", async (req, res, next) => {
         holdings: [],
         futures,
         credits,
-        settings: { firefishBorrowPercent, firefishTargetLtv, monthlyNeed, targetMonths, pot2Multiplier },
+        settings: { firefishBorrowPercent, firefishReservePercent, firefishTargetLtv, monthlyNeed, targetMonths, pot2Multiplier },
         targetModel: {
           configured: targetModelConfigured,
           monthlyNeed,
@@ -812,6 +818,7 @@ app.get("/api/dashboard", async (req, res, next) => {
           bitcoinTotalAmount: 0,
           bitcoinPositionCount: 0,
           firefishBorrowPercent,
+          firefishReservePercent,
           firefishTargetLtv,
           firefishCollateralBase: 0,
           firefishCollateralBtc: 0,
@@ -857,8 +864,7 @@ app.get("/api/dashboard", async (req, res, next) => {
       }
     }
 
-    const needsUsdFx = state.futures.some(f => ["USD", "USDT"].includes(f.currency))
-      || state.credits.some(c => c.type === "firefish" && ["USD", "USDT"].includes(c.currency));
+    const needsUsdFx = true; // Also needed for BTC/USD display.
     const fx = needsUsdFx ? await getEurUsdRate() : { eurUsd: null, date: null, source: "ECB", stale: false };
     const futures = state.futures.map(f => {
       const inputCurrency = ["EUR", "USD", "USDT"].includes(f.currency) ? f.currency : "EUR";
@@ -928,16 +934,19 @@ app.get("/api/dashboard", async (req, res, next) => {
       };
     });
 
+    for (const credit of credits) {
+      if (credit.type === "firefish") credit.effectiveDebtEur = effectiveFirefishDebt(credit);
+    }
     const revolvingCredits = credits.filter(c => c.type === "revolving");
     const firefishCredits = credits.filter(c => c.type === "firefish");
     const creditsUsed = revolvingCredits.reduce((sum, c) => sum + c.activeAmount, 0);
     const creditsLimit = revolvingCredits.reduce((sum, c) => sum + c.limit, 0);
     const firefishActive = firefishCredits
       .filter(c => String(c.status || "ACTIVE").toUpperCase() === "ACTIVE")
-      .reduce((sum, c) => sum + (c.activeAmountEur ?? 0), 0);
+      .reduce((sum, c) => sum + (c.effectiveDebtEur ?? 0), 0);
     const firefishPlanned = firefishCredits
       .filter(c => String(c.status || "").toUpperCase() === "PLANNED")
-      .reduce((sum, c) => sum + (c.activeAmountEur ?? 0), 0);
+      .reduce((sum, c) => sum + (c.effectiveDebtEur ?? 0), 0);
     const isBitcoinHolding = h => {
       const name = String(h.name || "").trim().toLowerCase();
       const type = String(h.type || "").trim().toLowerCase();
@@ -955,6 +964,7 @@ app.get("/api/dashboard", async (req, res, next) => {
     const bitcoinTotalValue = bitcoinHoldings.reduce((sum, h) => sum + Math.max(0, h.currentValue), 0);
     const bitcoinTotalAmount = bitcoinHoldings.reduce((sum, h) => sum + Math.max(0, safeNumber(h.shares)), 0);
     const firefishBorrowPercent = Math.min(100, Math.abs(safeNumber(state.settings?.firefishBorrowPercent)));
+    const firefishReservePercent = Math.min(firefishBorrowPercent, Math.max(0, safeNumber(state.settings?.firefishReservePercent)));
     const firefishTargetLtv = state.settings?.firefishTargetLtv == null
       ? 30
       : Math.min(50, Math.abs(safeNumber(state.settings.firefishTargetLtv)));
@@ -968,13 +978,61 @@ app.get("/api/dashboard", async (req, res, next) => {
     const pot2Target = pot3Target * pot2Multiplier;
     const pot2Current = bucketTotals["2"];
     const targetModelConfigured = monthlyNeed > 0 && targetMonths > 0;
-    const firefishCollateralBase = bitcoinTotalValue * firefishBorrowPercent / 100;
-    const firefishCollateralBtc = bitcoinTotalAmount * firefishBorrowPercent / 100;
-    const firefishTotalLimit = firefishCollateralBase * firefishTargetLtv / 100;
-    const firefishCurrentLtv = firefishCollateralBase > 0 ? firefishActive / firefishCollateralBase * 100 : 0;
-    const firefishPlannedLtv = firefishCollateralBase > 0
-      ? (firefishActive + firefishPlanned) / firefishCollateralBase * 100
-      : 0;
+    // Actual loan-level LTV uses the BTC collateral reported by Firefish, not
+    // the strategic allocation percentage. Null means no reliable valuation.
+    const btcEurPrice = bitcoinTotalAmount > 0 && bitcoinTotalValue > 0
+      ? bitcoinTotalValue / bitcoinTotalAmount : null;
+    for (const credit of firefishCredits) {
+      const collateralBtc = Math.max(0, safeNumber(credit.collateralBtc));
+      const collateralValueEur = btcEurPrice != null && collateralBtc > 0
+        ? collateralBtc * btcEurPrice : null;
+      const active = String(credit.status || "").toUpperCase() === "ACTIVE";
+      credit.collateralValueEur = collateralValueEur;
+      credit.actualLtv = active && collateralValueEur != null && collateralValueEur > 0
+        ? credit.effectiveDebtEur / collateralValueEur * 100 : null;
+    }
+    // A missing/zero collateral amount on an ACTIVE loan must never be treated
+    // as unpledged BTC: that would overstate available borrowing capacity.
+    const firefishCollateralComplete = firefishCredits.every(c =>
+      String(c.status || "").toUpperCase() !== "ACTIVE" || safeNumber(c.collateralBtc) > 0);
+    const activeCollateralCredits = firefishCredits.filter(c =>
+      String(c.status || "").toUpperCase() === "ACTIVE" && c.collateralValueEur != null);
+    const firefishActualCollateralBtc = activeCollateralCredits.reduce((sum, c) =>
+      sum + Math.max(0, safeNumber(c.collateralBtc)), 0);
+    const firefishActualCollateralValueEur = activeCollateralCredits.reduce((sum, c) =>
+      sum + c.collateralValueEur, 0);
+    const firefishActualLtv = firefishActualCollateralValueEur > 0
+      ? activeCollateralCredits.reduce((sum, c) => sum + c.effectiveDebtEur, 0)
+        / firefishActualCollateralValueEur * 100 : null;
+    // Allocation percentage applies to the ENTIRE BTC inventory. Existing
+    // pledged collateral consumes this global allocation first.
+    const firefishFreeBtc = Math.max(0, bitcoinTotalAmount - firefishActualCollateralBtc);
+    const firefishFreeCollateralValueEur = btcEurPrice == null ? null : firefishFreeBtc * btcEurPrice;
+    const firefishAllocatedBtc = bitcoinTotalAmount * firefishBorrowPercent / 100;
+    // Reserve is a protected share of TOTAL BTC, inside the Firefish allocation.
+    // Existing pledged collateral consumes the actively usable allocation.
+    const firefishReserveBtc = bitcoinTotalAmount * firefishReservePercent / 100;
+    const firefishUsableBtc = Math.max(0, firefishAllocatedBtc - firefishReserveBtc);
+    const firefishCollateralBtc = Math.max(0, firefishUsableBtc - firefishActualCollateralBtc);
+    const firefishAllocationExcessBtc = Math.max(0, firefishActualCollateralBtc - firefishUsableBtc);
+    const firefishCollateralBase = btcEurPrice == null ? 0 : firefishCollateralBtc * btcEurPrice;
+    const firefishTotalLimit = firefishCollateralComplete
+      ? firefishCollateralBase * firefishTargetLtv / 100 : 0;
+    // Strategic LTV measures debt against the full strategic BTC allocation.
+    // The protected reserve reduces new-loan capacity, not this LTV denominator.
+    const firefishStrategicValueEur = btcEurPrice == null
+      ? 0 : firefishAllocatedBtc * btcEurPrice;
+    const firefishCurrentLtv = firefishStrategicValueEur > 0
+      ? firefishActive / firefishStrategicValueEur * 100 : null;
+    const firefishPlannedLtv = firefishStrategicValueEur > 0
+      ? (firefishActive + firefishPlanned) / firefishStrategicValueEur * 100 : null;
+    const firefishAvailable = firefishTotalLimit;
+    const firefishAvailableAfterPlanning = Math.max(0, firefishAvailable - firefishPlanned);
+    const firefishAllBtcFreeCollateralBtc = firefishFreeBtc;
+    const firefishAllBtcCapacity = btcEurPrice == null ? 0
+      : firefishAllBtcFreeCollateralBtc * btcEurPrice * firefishTargetLtv / 100;
+    const btcUsdPrice = btcEurPrice != null && fx?.eurUsd > 0
+      ? btcEurPrice * fx.eurUsd : null;
 
     const parqetUpdatedAt = new Date().toISOString();
 
@@ -987,7 +1045,7 @@ app.get("/api/dashboard", async (req, res, next) => {
       holdings,
       futures,
       credits,
-      settings: { firefishBorrowPercent, firefishTargetLtv, monthlyNeed, targetMonths, pot2Multiplier },
+      settings: { firefishBorrowPercent, firefishReservePercent, firefishTargetLtv, monthlyNeed, targetMonths, pot2Multiplier },
       targetModel: {
         configured: targetModelConfigured,
         monthlyNeed,
@@ -1025,15 +1083,34 @@ app.get("/api/dashboard", async (req, res, next) => {
         bitcoinTotalAmount,
         bitcoinPositionCount: bitcoinHoldings.length,
         firefishBorrowPercent,
+        firefishReservePercent,
         firefishTargetLtv,
         firefishCollateralBase,
+        firefishActualCollateralBtc,
+        firefishCollateralComplete,
+        firefishActualCollateralValueEur,
+        firefishActualLtv,
+        btcEurPrice,
+        btcUsdPrice,
+        btcPriceSource: "Parqet-Portfolio-Bewertung / ECB-Referenzkurs",
+        btcPriceTimestamp: parqetUpdatedAt,
+        btcUsdFxStale: Boolean(fx?.stale),
+        firefishFreeBtc,
+        firefishFreeCollateralValueEur,
+        firefishAllBtcCapacity,
         firefishCollateralBtc,
+        firefishAllocatedBtc,
+        firefishReserveBtc,
+        firefishUsableBtc,
+        firefishAllocationExcessBtc,
+        firefishAllBtcFreeCollateralBtc,
         firefishCurrentLtv,
         firefishPlannedLtv,
         firefishTotalLimit,
-        firefishAvailable: Math.max(0, firefishTotalLimit - firefishActive),
-        firefishAvailableAfterPlanning: Math.max(0, firefishTotalLimit - firefishActive - firefishPlanned),
-        freeCreditLiquidity: Math.max(0, creditsLimit - creditsUsed) + Math.max(0, firefishTotalLimit - firefishActive)
+        firefishAvailable,
+        firefishAvailableAfterPlanning,
+        // Firefish new-loan capacity is theoretical and not a drawable facility.
+        freeCreditLiquidity: Math.max(0, creditsLimit - creditsUsed)
       }
     });
   } catch (err) { next(err); }
@@ -1066,6 +1143,17 @@ app.post("/api/futures", async (req, res) => {
     currency: ["EUR", "USD", "USDT"].includes(body.currency) ? body.currency : "EUR",
     note: String(body.note || "").trim()
   };
+  if (type === "firefish" && source === "manual") {
+    const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value)
+      && !Number.isNaN(Date.parse(value + "T00:00:00Z"))
+      && new Date(Date.parse(value + "T00:00:00Z")).toISOString().slice(0, 10) === value;
+    if (!String(body.rate ?? "").trim() || !Number.isFinite(Number(body.rate)) || Number(body.rate) < 0)
+      return res.status(400).json({ error: "Zinssatz p.a. ist fuer manuelle Bitcoin-Kredite erforderlich (>= 0)." });
+    if (!validDate(item.startDate) || !validDate(item.maturityDate) || item.maturityDate <= item.startDate)
+      return res.status(400).json({ error: "Gueltiges Startdatum und spaetere Faelligkeit sind erforderlich." });
+    if (!(item.activeAmount > 0))
+      return res.status(400).json({ error: "Kreditbetrag muss groesser als 0 sein." });
+  }
   if (!item.name) return res.status(400).json({ error: "Name fehlt" });
   const state = await getState();
   const idx = state.futures.findIndex(x => x.id === item.id);
@@ -1104,6 +1192,23 @@ function firefishDate(value) {
   return `${match[3]}-${match[2].padStart(2, "0")}-${match[1].padStart(2, "0")}`;
 }
 
+// Endfaellige, einfach verzinste manuelle BTC-Kredite (Actual/365).
+function effectiveFirefishDebt(credit) {
+  const principal = Math.max(0, safeNumber(credit.activeAmountEur));
+  if (credit.source === "firefish-csv") {
+    const due = Math.max(0, safeNumber(credit.amountDue));
+    return due > 0 ? due : principal;
+  }
+  const start = String(credit.startDate || "");
+  const maturity = String(credit.maturityDate || "");
+  const valid = date => /^\d{4}-\d{2}-\d{2}$/.test(date)
+    && !Number.isNaN(Date.parse(date + "T00:00:00Z"))
+    && new Date(Date.parse(date + "T00:00:00Z")).toISOString().slice(0, 10) === date;
+  if (!valid(start) || !valid(maturity) || safeNumber(credit.rate) < 0) return principal;
+  const days = (Date.parse(maturity + "T00:00:00Z") - Date.parse(start + "T00:00:00Z")) / 86400000;
+  return days > 0 ? principal * (1 + safeNumber(credit.rate) / 100 * days / 365) : principal;
+}
+
 function parseFirefishCsv(text) {
   const lines = String(text || "").replace(/^\uFEFF/, "").split(/\r?\n/).filter(line => line.trim());
   if (lines.length < 2) throw new Error("CSV enthält keine Kredite.");
@@ -1112,25 +1217,39 @@ function parseFirefishCsv(text) {
   for (const name of required) if (!headers.includes(name)) throw new Error(`Firefish-Spalte fehlt: ${name}`);
   const col = name => headers.indexOf(name);
 
+  const seenLoanIds = new Set();
   return lines.slice(1).map((line, index) => {
     const row = parseCsvLine(line);
     const loanId = String(row[col("Loan id")] || "").trim();
     const currency = String(row[col("Currency")] || "").trim().toUpperCase();
     const status = String(row[col("Status")] || "").trim().toUpperCase();
     if (!loanId) throw new Error(`Zeile ${index + 2}: Loan id fehlt.`);
+    if (seenLoanIds.has(loanId)) throw new Error(`Zeile ${index + 2}: doppelte Loan id ${loanId}.`);
+    seenLoanIds.add(loanId);
     if (!["EUR", "USDT", "USD"].includes(currency)) throw new Error(`Zeile ${index + 2}: Währung ${currency || "fehlt"} wird nicht unterstützt.`);
+    const mappedStatus = status === "PENDING_SETUP" ? "PLANNED" : status;
+    if (!["ACTIVE", "PLANNED", "CLOSED"].includes(mappedStatus)) {
+      throw new Error(`Zeile ${index + 2}: unbekannter Firefish-Status ${status || "(leer)"}.`);
+    }
+    const optional = name => col(name) >= 0 ? row[col(name)] : "";
     return {
       id: crypto.randomUUID(),
       name: `Firefish ${loanId}`,
       type: "firefish",
       source: "firefish-csv",
       firefishLoanId: loanId,
+      sourceStatus: status,
+      collateralBtc: Math.abs(safeNumber(optional("Collateral sum (BTC)"))),
+      liquidationPrice: Math.abs(safeNumber(optional("Liquidation price"))),
+      amountDue: Math.abs(safeNumber(optional("Amount due"))),
+      originationFeeSat: Math.abs(safeNumber(optional("Origination fee (Sat)"))),
+      closedAt: firefishDate(optional("Closed at (dd.mm.yyyy)")),
       startDate: firefishDate(row[col("Start date (dd.mm.yyyy)")]),
       maturityDate: firefishDate(row[col("Maturity date (dd.mm.yyyy)")]),
       rate: safeNumber(row[col("Interest rate (% p.a.)")]),
       currency,
       activeAmount: Math.abs(safeNumber(row[col("Loan amount")])),
-      status: status || "UNKNOWN",
+      status: mappedStatus,
       portfolioId: "",
       holdingId: "",
       limit: 0,
@@ -1147,21 +1266,37 @@ app.post("/api/credits/firefish/import", async (req, res) => {
     const existingFirefish = state.credits.filter(c => c.type === "firefish");
     const nonCsvCredits = state.credits.filter(c => !(c.type === "firefish" && c.source === "firefish-csv"));
 
-    let added = imported;
+    // Stable IDs on re-import, including status changes (PLANNED -> ACTIVE).
+    const existingByLoanId = new Map(existingFirefish
+      .filter(c => c.source === "firefish-csv" && c.firefishLoanId)
+      .map(c => [String(c.firefishLoanId), c]));
+    const updatedRows = imported.map(c => {
+      const previous = existingByLoanId.get(c.firefishLoanId);
+      return previous ? { ...previous, ...c, id: previous.id } : c;
+    });
+    const updated = updatedRows.filter(c => existingByLoanId.has(c.firefishLoanId)).length;
+    let added;
     let skipped = 0;
     if (mode === "new") {
-      const known = new Set(existingFirefish.map(c => String(c.firefishLoanId || "")).filter(Boolean));
-      added = imported.filter(c => !known.has(c.firefishLoanId));
-      skipped = imported.length - added.length;
-      state.credits = [...state.credits, ...added];
+      // Existing CSV loans are refreshed; manually entered loans stay untouched.
+      const manualIds = new Set(existingFirefish
+        .filter(c => c.source !== "firefish-csv")
+        .map(c => String(c.firefishLoanId || "")).filter(Boolean));
+      added = updatedRows.filter(c => !manualIds.has(c.firefishLoanId));
+      skipped = updatedRows.length - added.length;
+      const importedIds = new Set(added.map(c => c.firefishLoanId));
+      state.credits = [
+        ...state.credits.filter(c => !(c.type === "firefish" && c.source === "firefish-csv" && importedIds.has(String(c.firefishLoanId)))),
+        ...added
+      ];
     } else {
-      // Replace only earlier CSV imports. Manually planned/entered Firefish loans
-      // and all revolving credits remain untouched.
-      state.credits = [...nonCsvCredits, ...imported];
+      // Replace only CSV imports, preserve manually entered loans and stable IDs.
+      added = updatedRows;
+      state.credits = [...nonCsvCredits, ...added];
     }
 
     await saveState(state);
-    res.json({ ok: true, imported: added.length, skipped, totalRows: imported.length, mode });
+    res.json({ ok: true, imported: added.length, updated, skipped, totalRows: imported.length, mode });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -1185,12 +1320,24 @@ app.post("/api/credits", async (req, res) => {
     activeAmount: safeNumber(body.activeAmount ?? body.used),
     limit: type === "revolving" ? Math.abs(safeNumber(body.limit)) : 0,
     rate: safeNumber(body.rate),
+    collateralBtc: type === "firefish" ? Number(body.collateralBtc) : null,
     status: type === "firefish" ? firefishStatus : "",
     currency: type === "firefish" ? firefishCurrency : "EUR",
     startDate: type === "firefish" ? String(body.startDate || "").trim() : "",
     maturityDate: type === "firefish" ? String(body.maturityDate || "").trim() : "",
     note: String(body.note || "").trim()
   };
+  if (type === "firefish" && source === "manual") {
+    const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value)
+      && !Number.isNaN(Date.parse(value + "T00:00:00Z"))
+      && new Date(Date.parse(value + "T00:00:00Z")).toISOString().slice(0, 10) === value;
+    if (!String(body.rate ?? "").trim() || !Number.isFinite(Number(body.rate)) || Number(body.rate) < 0)
+      return res.status(400).json({ error: "Zinssatz p.a. ist fuer manuelle Bitcoin-Kredite erforderlich (>= 0)." });
+    if (!validDate(item.startDate) || !validDate(item.maturityDate) || item.maturityDate <= item.startDate)
+      return res.status(400).json({ error: "Gueltiges Startdatum und spaetere Faelligkeit sind erforderlich." });
+    if (!(item.activeAmount > 0))
+      return res.status(400).json({ error: "Kreditbetrag muss groesser als 0 sein." });
+  }
   if (!item.name) return res.status(400).json({ error: "Name fehlt" });
   if (source === "parqet" && !item.portfolioId) {
     return res.status(400).json({ error: "Parqet-Portfolio fehlt" });
@@ -1199,7 +1346,18 @@ app.post("/api/credits", async (req, res) => {
     return res.status(400).json({ error: "Parqet-Position fehlt" });
   }
 
+  // CSV-importierte Kredite werden ausschließlich über den CSV-Import gepflegt.
   const state = await getState();
+  const existing = state.credits.find(x => x.id === item.id);
+  if (existing?.source === "firefish-csv") return res.status(409).json({ error: "CSV-Kredite können nicht manuell bearbeitet werden." });
+  if (type === "firefish") {
+    const raw = String(body.collateralBtc ?? "").trim();
+    const amount = Number(raw);
+    if (!raw || !Number.isFinite(amount) || amount <= 0 || amount > 21000000 || !/^\d+(?:\.\d{1,8})?$/.test(raw)) {
+      return res.status(400).json({ error: "Kollateral (BTC) muss größer 0 sein und maximal 8 Nachkommastellen haben." });
+    }
+    item.collateralBtc = amount;
+  }
   const idx = state.credits.findIndex(x => x.id === item.id);
   if (idx >= 0) state.credits[idx] = item;
   else state.credits.push(item);
@@ -1212,11 +1370,14 @@ app.post("/api/settings/firefish", async (req, res) => {
   state.settings = state.settings || {};
   const percent = Math.min(100, Math.abs(safeNumber(req.body?.borrowPercent)));
   const targetLtv = Math.min(50, Math.abs(safeNumber(req.body?.targetLtv)));
+  const reservePercent = Math.max(0, Math.min(100, safeNumber(req.body?.reservePercent)));
+  if (reservePercent > percent) return res.status(400).json({ error: "Reserve BTC (%) darf die Firefish-Kollateralquote nicht überschreiten." });
   state.settings.firefishBorrowPercent = percent;
+  state.settings.firefishReservePercent = reservePercent;
   state.settings.firefishTargetLtv = targetLtv;
   delete state.settings.firefishTotalLimit;
   await saveState(state);
-  res.json({ ok: true, firefishBorrowPercent: percent, firefishTargetLtv: targetLtv });
+  res.json({ ok: true, firefishBorrowPercent: percent, firefishReservePercent: reservePercent, firefishTargetLtv: targetLtv });
 });
 
 app.post("/api/settings/targets", async (req, res) => {
@@ -1277,6 +1438,7 @@ function validateBackupPayload(payload) {
     credits: data.credits || [],
     settings: {
       firefishBorrowPercent: Math.min(100, Math.abs(safeNumber(data.settings?.firefishBorrowPercent))),
+      firefishReservePercent: Math.min(100, Math.abs(safeNumber(data.settings?.firefishReservePercent)), Math.min(100, Math.abs(safeNumber(data.settings?.firefishBorrowPercent)))),
       firefishTargetLtv: data.settings?.firefishTargetLtv == null ? 30 : Math.min(50, Math.abs(safeNumber(data.settings.firefishTargetLtv))),
       monthlyNeed: Math.max(0, safeNumber(data.settings?.monthlyNeed)),
       targetMonths: Math.max(0, Math.trunc(safeNumber(data.settings?.targetMonths))),
@@ -1400,6 +1562,7 @@ app.get("/api/config/export", async (_req, res) => {
       credits: state.credits || [],
       settings: {
         firefishBorrowPercent: Math.min(100, Math.abs(safeNumber(state.settings?.firefishBorrowPercent))),
+        firefishReservePercent: Math.min(100, Math.abs(safeNumber(state.settings?.firefishReservePercent)), Math.min(100, Math.abs(safeNumber(state.settings?.firefishBorrowPercent)))),
         firefishTargetLtv: state.settings?.firefishTargetLtv == null ? 30 : Math.min(50, Math.abs(safeNumber(state.settings.firefishTargetLtv))),
         monthlyNeed: Math.max(0, safeNumber(state.settings?.monthlyNeed)),
         targetMonths: Math.max(0, Math.trunc(safeNumber(state.settings?.targetMonths))),

@@ -142,10 +142,20 @@ function renderOverview() {
   const assigned = Number(dashboard.totals.assignedAssets || 0);
   $("assignedAssets").textContent = money(assigned);
   $("freeCreditLiquidity").textContent = money(dashboard.totals.freeCreditLiquidity);
+  const totals = dashboard.totals;
+  const formatQuote = (value, c) => value == null || !Number.isFinite(Number(value))
+    ? "–" : new Intl.NumberFormat("de-DE", { style: "currency", currency: c, maximumFractionDigits: 0 }).format(value);
+  $("btcPriceEur").textContent = formatQuote(totals.btcEurPrice, "EUR");
+  $("btcPriceUsd").textContent = formatQuote(totals.btcUsdPrice, "USD");
+  $("btcPriceSource").textContent = totals.btcEurPrice == null
+    ? "Kein verlässlicher BTC-Kurs aus Parqet verfügbar"
+    : `Parqet-Bewertung / ECB ${dashboard.fx?.date || "–"}${totals.btcUsdFxStale ? " (FX veraltet)" : ""} · Abfrage ${new Date(totals.btcPriceTimestamp).toLocaleString("de-DE")}`;
   const monthlyNeed = Number(dashboard?.targetModel?.monthlyNeed || 0);
   const includeCredit = $("includeCreditLiquidity")?.checked === true;
-  const creditLiquidity = Number(dashboard.totals.freeCreditLiquidity || 0);
-  const coverageBase = assigned + (includeCredit ? creditLiquidity : 0);
+  const revolvingLiquidity = Number(dashboard.totals.freeCreditLiquidity || 0);
+  const firefishCapacity = Number(dashboard.totals.firefishAvailable || 0);
+  // Simulation only: potential new BTC-backed borrowing is not a committed line.
+  const coverageBase = assigned + (includeCredit ? revolvingLiquidity + firefishCapacity : 0);
 
   if ($("totalCoverage")) {
     if (monthlyNeed > 0) {
@@ -230,9 +240,11 @@ function renderCredits() {
   const revolving = dashboard.credits.filter(c => c.type === "revolving");
   const firefish = dashboard.credits.filter(c => c.type === "firefish");
 
-  $("creditUsed").textContent = `${money(dashboard.totals.freeCreditLiquidity)} frei`;
+  const simulatedFirefish = dashboard.totals.firefishAvailable;
+  const simulatedTotal = Number(dashboard.totals.freeCreditLiquidity || 0) + Number(simulatedFirefish || 0);
+  $("creditUsed").textContent = `${money(simulatedTotal)} potenziell`;
   $("creditSummary").innerHTML =
-    `<span>Firefish frei: <strong>${money(dashboard.totals.firefishAvailable)}</strong></span>` +
+    `<span>Firefish potenziell: <strong>${money(simulatedFirefish)}</strong></span>` +
     `<span>Rahmenkredite frei: <strong>${money(dashboard.totals.creditsAvailable)}</strong></span>`;
 
   const sourceText = c => c.source === "parqet"
@@ -251,10 +263,40 @@ function renderCredits() {
     </div>`;
   };
 
+  // Loan-level metrics are informational only; strategic capacity remains unchanged.
+  const ltvText = value => Number.isFinite(value) ? `${num(value, 1)} %` : "–";
+  const firefishMetrics = c => {
+    if (c.type !== "firefish") return "";
+    if (c.status !== "ACTIVE") return `<div class="credit-metrics"><small>Kein aktives Collateral${c.sourceStatus === "PENDING_SETUP" ? " · Firefish: PENDING_SETUP" : ""}</small></div>`;
+    const btc = Number(c.collateralBtc);
+    const collateral = Number.isFinite(btc) && btc > 0 ? `${num(btc, 8)} BTC` : "–";
+    const liquidation = Number(c.liquidationPrice);
+    const liquidationText = Number.isFinite(liquidation) && liquidation > 0 ? moneyIn(liquidation, c.currency || "EUR") : "–";
+    return `<div class="credit-metrics">
+      <span>Collateral: <strong>${collateral}</strong></span>
+      <span>Ist-LTV: <strong>${ltvText(c.actualLtv)}</strong></span>
+      ${Number.isFinite(liquidation) && liquidation > 0 ? `<span>Liquidationspreis: <strong>${liquidationText}</strong></span>` : ""}
+      ${c.maturityDate ? `<span>Fälligkeit: <strong>${maturityLabel(c.maturityDate)}</strong></span>` : ""}
+    </div>`;
+  };
+
+  // Calendar-day difference in UTC avoids daylight-saving time distortions.
+  const maturityLabel = dateText => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateText || "")) return escapeHtml(dateText || "–");
+    const due = Date.parse(`${dateText}T00:00:00Z`);
+    if (!Number.isFinite(due) || new Date(due).toISOString().slice(0, 10) !== dateText) return escapeHtml(dateText);
+    const now = new Date();
+    const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    const days = Math.round((due - today) / 86400000);
+    return `${escapeHtml(dateText)} (${days} Tage)`;
+  };
+
   const creditRow = c => {
     const details = c.type === "firefish"
       ? `${escapeHtml(c.status || "ACTIVE")} · ${moneyIn(c.activeAmount, c.currency || "EUR")}`
       : `Genutzt ${money(c.activeAmount)} / Limit ${money(c.limit)} · verfügbar ${money(Math.max(0, c.limit - c.activeAmount))}`;
+    const dueInfo = c.type === "firefish" && Number.isFinite(c.effectiveDebtEur)
+      ? ` · Rueckzahlung: ${money(c.effectiveDebtEur)}` : "";
     const utilization = c.type === "revolving" && c.limit > 0
       ? utilizationBar(c.activeAmount, c.limit, "Auslastung")
       : "";
@@ -262,8 +304,9 @@ function renderCredits() {
     return `<div class="position">
       <div>
         <strong>${escapeHtml(c.name)}</strong><br>
-        <small>${details} · ${num(c.rate)} % p.a.${c.firefishLoanId ? ` · Loan ${escapeHtml(c.firefishLoanId)}` : ""}${c.startDate ? ` · ${escapeHtml(c.startDate)} → ${escapeHtml(c.maturityDate || "–")}` : ""} · ${sourceText(c)}${c.note ? " · " + escapeHtml(c.note) : ""}</small>
+        <small>${details} · ${num(c.rate)} % p.a.${dueInfo}${c.firefishLoanId ? ` · Loan ${escapeHtml(c.firefishLoanId)}` : ""}${c.startDate ? ` · ${escapeHtml(c.startDate)}` : ""} · ${sourceText(c)}${c.note ? " · " + escapeHtml(c.note) : ""}</small>
         ${utilization}
+        ${firefishMetrics(c)}
       </div>
       <div class="row">
         ${c.source === "firefish-csv" ? "" : `<button class="secondary edit-credit" data-id="${escapeHtml(c.id)}">Bearbeiten</button>`}
@@ -277,22 +320,33 @@ function renderCredits() {
   el.innerHTML = dashboard.credits.length ? `
     <div class="credit-group">
       <div class="credit-group-head">
-        <h3>Firefish</h3>
+        <h3>Bitcoin-besicherte Kredite</h3>
       </div>
       <div class="mini-summary credit-summary-highlight">
         <span>BTC-Basis: <strong>${money(dashboard.totals.bitcoinTotalValue)}</strong> (${dashboard.totals.bitcoinPositionCount} Position${dashboard.totals.bitcoinPositionCount === 1 ? "" : "en"})</span>
-        <span>Für Firefish: <strong>${num(dashboard.totals.firefishBorrowPercent)} %</strong></span>
-        <span>Collateral-Basis: <strong>${num(dashboard.totals.firefishCollateralBtc, 8)} BTC</strong></span>
+        <span>BTC gesamt: <strong>${num(dashboard.totals.bitcoinTotalAmount, 8)} BTC</strong></span>
+        <span>Zugeteiltes Kollateral (${num(dashboard.totals.firefishBorrowPercent)} %): <strong>${num(dashboard.totals.firefishAllocatedBtc, 8)} BTC</strong></span>
+        <span>Reserve (${num(dashboard.totals.firefishReservePercent)} %): <strong>${num(dashboard.totals.firefishReserveBtc, 8)} BTC</strong></span>
+        <span>Maximal aktiv hinterlegbar: <strong>${num(dashboard.totals.firefishUsableBtc, 8)} BTC</strong></span>
+        <span>Noch beleihbar: <strong>${num(dashboard.totals.firefishCollateralBtc, 8)} BTC</strong></span>
+        <span>Hinterlegt: <strong>${dashboard.totals.firefishCollateralComplete === false ? "– (Firefish-CSV prüfen)" : `${num(dashboard.totals.firefishActualCollateralBtc, 8)} BTC`}</strong></span>
+        ${Number(dashboard.totals.firefishAllocationExcessBtc || 0) > 0 ? `<span class="collateral-limit-warning">Strategisches Kollaterallimit überschritten: <strong>${num(dashboard.totals.firefishAllocationExcessBtc, 8)} BTC</strong></span>` : ""}
+        <span>Ist-LTV: <strong>${ltvText(dashboard.totals.firefishActualLtv)}</strong></span>
         <span>Ziel-LTV: <strong>${num(dashboard.totals.firefishTargetLtv)} %</strong></span>
         <span>Strategischer LTV: <strong>${num(dashboard.totals.firefishCurrentLtv)} %</strong></span>
         <span>Strategischer LTV nach Planung: <strong>${num(dashboard.totals.firefishPlannedLtv)} %</strong></span>
         <span>Aktiv gesamt: <strong>${money(dashboard.totals.firefishActive)}</strong></span>
         <span>Geplant: <strong>${money(dashboard.totals.firefishPlanned)}</strong></span>
-        <span>Strategisches Kreditlimit: <strong>${money(dashboard.totals.firefishTotalLimit)}</strong></span>
-        <span>Freie Kapazität: <strong>${money(dashboard.totals.firefishAvailable)}</strong></span>
+        <span>Potenzielle neue Kreditaufnahme: <strong>${dashboard.totals.firefishCollateralComplete === false ? "– (Collateral-Daten fehlen)" : money(simulatedFirefish)}</strong></span>
         <span>Nach Planung: <strong>${money(dashboard.totals.firefishAvailableAfterPlanning)}</strong></span>
+        <span><a class="firefish-article-link" href="https://freiheitskapital.substack.com/p/bitcoin-beleihen-ohne-die-kontrolle" target="_blank" rel="noopener noreferrer">Leitartikel: Bitcoin beleihen, ohne die Kontrolle zu verlieren ↗</a></span>
       </div>
-      ${dashboard.totals.firefishTotalLimit > 0 ? utilizationBar(dashboard.totals.firefishActive, dashboard.totals.firefishTotalLimit, "Firefish-Auslastung") : ""}
+      ${dashboard.totals.firefishCollateralComplete === false
+        ? `<div class="utilization"><div class="utilization-head"><span>Strategische Kollateralauslastung</span><strong>– (Collateral-Daten fehlen)</strong></div></div>`
+        : Number(dashboard.totals.firefishUsableBtc) > 0
+          ? utilizationBar(Number(dashboard.totals.firefishActualCollateralBtc || 0), Number(dashboard.totals.firefishUsableBtc), "Strategische Kollateralauslastung")
+          : `<div class="utilization${Number(dashboard.totals.firefishActualCollateralBtc || 0) > 0 ? " over-limit" : ""}"><div class="utilization-head"><span>Strategische Kollateralauslastung</span><strong>${Number(dashboard.totals.firefishActualCollateralBtc || 0) > 0 ? "Limit überschritten (0 BTC verfügbar)" : "0 %"}</strong></div><div class="utilization-track"><div class="utilization-fill" style="width:${Number(dashboard.totals.firefishActualCollateralBtc || 0) > 0 ? 100 : 0}%"></div></div></div>`}
+
       ${firefish.length ? firefish.map(creditRow).join("") : `<div class="empty">Keine aktiven Firefish-Kredite</div>`}
     </div>
     <div class="credit-group">
@@ -324,6 +378,7 @@ function renderCredits() {
       $("creditUsedInput").value = credit.activeAmount ?? "";
       $("creditLimit").value = credit.limit ?? "";
       $("creditRate").value = credit.rate ?? "";
+      $("creditCollateralBtc").value = credit.collateralBtc ?? "";
       $("creditNote").value = credit.note || "";
       updateCreditForm();
       $("addCreditBtn").textContent = "Änderungen speichern";
@@ -422,6 +477,8 @@ function updateCreditForm() {
   $("creditPortfolioLabel").classList.toggle("hidden", !isParqet);
   $("creditHoldingLabel").classList.toggle("hidden", !isParqet);
   $("creditLimitLabel").classList.toggle("hidden", isFirefish);
+  $("creditCollateralLabel").classList.toggle("hidden", !isFirefish);
+  $("creditCollateralBtc").required = isFirefish;
 
   ["creditStatusLabel","creditCurrencyLabel","creditStartDateLabel","creditMaturityDateLabel"]
     .forEach(id => $(id).classList.toggle("hidden", !isFirefish));
@@ -429,7 +486,7 @@ function updateCreditForm() {
 
 function resetCreditForm() {
   editingCreditId = null;
-  ["creditName","creditUsedInput","creditLimit","creditRate","creditNote"].forEach(id => {
+  ["creditName","creditUsedInput","creditLimit","creditRate","creditCollateralBtc","creditNote"].forEach(id => {
     $(id).value = "";
   });
   $("creditType").value = "revolving";
@@ -655,6 +712,7 @@ function clearProfileSettingsView() {
   $("targetMonths").value = "";
   $("pot2Multiplier").value = "";
   $("firefishBorrowPercent").value = "";
+  $("firefishReservePercent").value = "";
   $("firefishTargetLtv").value = "";
 }
 
@@ -741,6 +799,7 @@ function renderLoadedDashboard() {
   updateCreditForm();
 
   $("firefishBorrowPercent").value = dashboard.settings?.firefishBorrowPercent ?? "";
+  $("firefishReservePercent").value = dashboard.settings?.firefishReservePercent ?? 0;
   $("firefishTargetLtv").value = dashboard.settings?.firefishTargetLtv ?? 30;
   $("monthlyNeed").value = dashboard.settings?.monthlyNeed || "";
   $("targetMonths").value = dashboard.settings?.targetMonths || "";
@@ -969,6 +1028,7 @@ $("saveFirefishSettingsBtn").addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({
         borrowPercent: $("firefishBorrowPercent").value,
+        reservePercent: $("firefishReservePercent").value,
         targetLtv: $("firefishTargetLtv").value
       })
     });
@@ -976,7 +1036,7 @@ $("saveFirefishSettingsBtn").addEventListener("click", async () => {
     await loadDashboard();
 
     button.textContent = "Gespeichert ✓";
-    notice(`Firefish-Parameter gespeichert: ${num(dashboard.settings?.firefishBorrowPercent || 0, 1)} % BTC-Anteil · ${num(dashboard.settings?.firefishTargetLtv || 0, 1)} % Ziel-LTV.`);
+    notice(`Firefish-Parameter gespeichert: ${num(dashboard.settings?.firefishBorrowPercent || 0, 1)} % BTC-Anteil · ${num(dashboard.settings?.firefishReservePercent ?? 0, 1)} % Reserve · ${num(dashboard.settings?.firefishTargetLtv || 0, 1)} % Ziel-LTV.`);
 
     setTimeout(() => {
       button.textContent = originalText;
@@ -1033,6 +1093,7 @@ $("addCreditBtn").addEventListener("click", async () => {
         activeAmount: $("creditUsedInput").value,
         limit: $("creditLimit").value,
         rate: $("creditRate").value,
+        collateralBtc: $("creditType").value === "firefish" ? $("creditCollateralBtc").value : null,
         status: $("creditStatus").value,
         currency: $("creditCurrency").value,
         startDate: $("creditStartDate").value,

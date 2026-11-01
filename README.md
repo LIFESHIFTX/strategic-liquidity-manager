@@ -269,6 +269,29 @@ Freiheitskapital beleuchtet die strategischen Hintergründe des Bitcoin-basierte
 
 Der Beitrag **„Bitcoin beleihen, ohne die Kontrolle zu verlieren“** erläutert die Überlegungen hinter der Nutzung von Bitcoin als Kreditsicherheit und zeigt, wie der Strategic Liquidity Manager bei der praktischen Umsetzung unterstützt.
 
+## v1.5.1: Strategische BTC-Kollateralreserve
+
+Für Firefish ist der Parameter **„Reserve BTC (%)“** verfügbar. Er bezieht sich auf den **gesamten BTC-Bestand** und bezeichnet den innerhalb der maximalen Firefish-Kollateralquote geschützten Anteil, der nicht für neue Kredite verplant wird. Die Reserve ist **kein zusätzliches Budget außerhalb** der Kollateralquote.
+
+- **Technischer Default: 0 %** – bestehende Installationen behalten zunächst ihre bisherige Kreditkapazitätsberechnung.
+- **Orientierungswert: 5 %** des BTC-Gesamtbestands (individuell anzupassen, keine allgemeine Empfehlung).
+- **Plausibilität:** `0 % ≤ Reserve BTC (%) ≤ maximale Firefish-Kollateralquote (%)`.
+
+Die geplante Berechnung lautet:
+
+```text
+BTC-Budget           = BTC-Gesamtbestand × maximale Kollateralquote / 100
+BTC-Reserve          = BTC-Gesamtbestand × Reserve BTC (%) / 100
+BTC-frei-beleihbar   = max(0, BTC-Budget − BTC-Reserve − bereits hinterlegte BTC)
+Theoretischer Kredit = BTC-frei-beleihbar × BTC/EUR × Ziel-LTV / 100
+```
+
+Die **tatsächlich zusätzlich verfügbare Kreditkapazität** muss außerdem bestehende Firefish-Gesamt- und Neuaufnahmelimits berücksichtigen; maßgeblich ist die jeweils engste Grenze. Bestehende Kredite und bereits hinterlegte BTC dürfen nicht erneut als frei verfügbar gezählt werden. Der strategische LTV bleibt von dem tatsächlichen LTV einzelner Kredite getrennt.
+
+**Hinweis bei Aktivierung:** Die Reserve vermindert das aktiv nutzbare Kollateral. Dadurch kann die bisherige strategische Obergrenze überschritten werden. Gegebenenfalls muss die **maximale Firefish-Kollateralquote angehoben** werden, damit bereits hinterlegte BTC und die gewünschte Reserve innerhalb des Budgets liegen. Der SLM verändert keine bestehenden Kredite oder Sicherheiten automatisch.
+
+Hintergründe: [Bitcoin beleihen, ohne die Kontrolle zu verlieren](https://freiheitskapital.substack.com/p/bitcoin-beleihen-ohne-die-kontrolle).
+
 ## Projekt unterstützen
 
 SLM ist freie Open-Source-Software. Wenn dir die Anwendung einen Mehrwert bietet, kannst du die weitere Entwicklung freiwillig über **Bitcoin / Lightning** unterstützen. Die Unterstützungsfunktion ist direkt in der Anwendung verfügbar.
