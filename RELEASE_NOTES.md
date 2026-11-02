@@ -33,6 +33,13 @@
 - Bestehende Kredite und Sicherheiten werden nicht automatisch verändert.
 - Die Kreditfälligkeit dient ausschließlich der Information; es erfolgt keine automatische Risikoüberwachung.
 
+### Sicherheit und Laufzeitumgebung
+
+- Aktualisierung der produktiven Node.js-Abhängigkeiten zur Behebung von drei bekannten Sicherheitslücken (1 kritisch, 1 hoch, 1 moderat).
+- Sicherheitsupdates für `body-parser` (2.4.0), `proxy-addr` (2.0.8) und `qs` (6.17.1).
+- Erfolgreiche Sicherheitsprüfung mit `npm audit`: **0 bekannte Schwachstellen**.
+- Windows- und Linux-Releasepakete mit den aktualisierten Abhängigkeiten neu erstellt.
+
 ## v1.5.0
 
 ### Dashboard und Reichweite
