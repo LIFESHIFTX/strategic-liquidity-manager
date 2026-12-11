@@ -250,7 +250,7 @@ function renderCredits() {
   const sourceText = c => c.source === "parqet"
     ? (c.sourceFound
         ? `Parqet: ${escapeHtml(c.sourcePortfolioName || c.portfolioId || "")} → ${escapeHtml(c.sourceHoldingName || c.holdingId || "")}`
-        : `Parqet: Quelle nicht gefunden`)
+        : (dashboard.offline ? `Parqet: Daten nicht verfügbar` : `Parqet: Quelle nicht gefunden`))
     : (c.source === "firefish-csv" ? "Firefish CSV" : "manuell");
 
   const utilizationBar = (used, limit, label) => {
@@ -292,19 +292,24 @@ function renderCredits() {
   };
 
   const creditRow = c => {
-    const details = c.type === "firefish"
+    const usageUnknown = dashboard.offline && c.source === "parqet";
+    const details = usageUnknown
+      ? (c.type === "firefish" ? `${escapeHtml(c.status || "ACTIVE")} · –` : `Genutzt – / Limit ${money(c.limit)} · verfügbar –`)
+      : c.type === "firefish"
       ? `${escapeHtml(c.status || "ACTIVE")} · ${moneyIn(c.activeAmount, c.currency || "EUR")}`
       : `Genutzt ${money(c.activeAmount)} / Limit ${money(c.limit)} · verfügbar ${money(Math.max(0, c.limit - c.activeAmount))}`;
     const dueInfo = c.type === "firefish" && Number.isFinite(c.effectiveDebtEur)
       ? ` · Rueckzahlung: ${money(c.effectiveDebtEur)}` : "";
-    const utilization = c.type === "revolving" && c.limit > 0
+    const utilization = c.type === "revolving" && usageUnknown
+      ? `<div class="utilization"><div class="utilization-head"><span>Auslastung</span><strong>–</strong></div></div>`
+      : c.type === "revolving" && c.limit > 0
       ? utilizationBar(c.activeAmount, c.limit, "Auslastung")
       : "";
 
     return `<div class="position">
       <div>
         <strong>${escapeHtml(c.name)}</strong><br>
-        <small>${details} · ${num(c.rate)} % p.a.${dueInfo}${c.firefishLoanId ? ` · Loan ${escapeHtml(c.firefishLoanId)}` : ""}${c.startDate ? ` · ${escapeHtml(c.startDate)}` : ""} · ${sourceText(c)}${c.note ? " · " + escapeHtml(c.note) : ""}</small>
+        <small>${details} · ${num(c.rate)} % p.a.${usageUnknown ? "" : dueInfo}${c.firefishLoanId ? ` · Loan ${escapeHtml(c.firefishLoanId)}` : ""}${c.startDate ? ` · ${escapeHtml(c.startDate)}` : ""} · ${sourceText(c)}${c.note ? " · " + escapeHtml(c.note) : ""}</small>
         ${utilization}
         ${firefishMetrics(c)}
       </div>
@@ -564,7 +569,9 @@ function renderDataFreshness() {
     fxText = fx.date ? `${fx.date}${fx.stale ? " (Cache)" : ""}` : "nicht verfügbar";
   }
 
-  el.textContent = `Datenstand · Parqet ${parqetTime} · ECB ${fxText}`;
+  el.textContent = dashboard.offline
+    ? "LOCAL · Keine Parqet-Istdaten · Bewertungen und Summen unvollständig, nicht als Istwerte verwenden"
+    : `Datenstand · Parqet ${parqetTime} · ECB ${fxText}`;
 }
 
 function renderActiveProfilePortfolioManager(active) {
@@ -736,6 +743,9 @@ function clearDashboardView() {
   });
   const creditSummary = $("creditSummary");
   if (creditSummary) creditSummary.innerHTML = "";
+  $("btcPriceEur").textContent = "–";
+  $("btcPriceUsd").textContent = "–";
+  $("btcPriceSource").textContent = "Keine aktuelle Bewertung verfügbar";
   const freshness = $("dataFreshness");
   if (freshness) freshness.textContent = "Datenstand · Parqet – · ECB –";
 }
@@ -771,9 +781,21 @@ async function loadDashboard() {
       return false;
     }
 
-    if (e.status === 403) {
-      dashboard = await api(`/api/dashboard?local=1&_=${Date.now()}`);
-      renderLoadedDashboard();
+    if (e.status === 403 || e.status === 429) {
+      try {
+        dashboard = await api(`/api/dashboard?local=1&_=${Date.now()}`);
+        renderLoadedDashboard();
+      } catch (localError) {
+        dashboard = null;
+        clearDashboardView();
+        clearProfileSettingsView();
+        notice(`${e.message} · Lokale Daten konnten nicht geladen werden: ${localError.message}`, true);
+        return false;
+      }
+      if (e.status === 429) {
+        notice("Parqet-API-Limit erreicht. Lokale Daten sind verfügbar; bitte später aktualisieren. Marktwertabhängige Kennzahlen sind nicht verfügbar.", true);
+        return false;
+      }
 
       notice(
         "Für dieses Profil sind aktuell nicht alle benötigten Parqet-Portfolios freigegeben. " +
@@ -814,6 +836,13 @@ function renderLoadedDashboard() {
   renderFutures();
   renderCredits();
   renderHoldings();
+  if (dashboard.offline) {
+    // The local endpoint contains partial totals, not a portfolio valuation.
+    ["assignedAssets", "freeCreditLiquidity", "creditUsed", "totalCoverage", "total1", "total2", "total3", "share1", "share2", "share3"].forEach(id => $(id).textContent = "–");
+    ["allocation1", "allocation2", "allocation3"].forEach(id => $(id).style.width = "0%");
+    ["targetModel1", "targetModel2", "targetModel3", "creditSummary"].forEach(id => $(id).textContent = "Keine vollständige Bewertung verfügbar");
+    $("credits").querySelectorAll(".credit-summary-highlight, .credit-group > .utilization").forEach(el => el.hidden = true);
+  }
 }
 
 function showFirstRunWelcome(show) {
@@ -1007,12 +1036,13 @@ $("cancelFutureEditBtn")
 $("saveTargetSettingsBtn").addEventListener("click", async () => {
   const button = $("saveTargetSettingsBtn");
   const originalText = "Zielmodell speichern";
+  if (!dashboard?.settings || !dashboard?.targetModel) return notice("Lokale Einstellungen noch nicht geladen. Speichern nicht möglich.", true);
   try {
     button.disabled = true; button.textContent = "Speichere …";
-    await api("/api/settings/targets", { method: "POST", body: JSON.stringify({ monthlyNeed: $("monthlyNeed").value, targetMonths: $("targetMonths").value, pot2Multiplier: $("pot2Multiplier").value }) });
-    await loadDashboard();
+    const saved = await api("/api/settings/targets", { method: "POST", body: JSON.stringify({ monthlyNeed: $("monthlyNeed").value, targetMonths: $("targetMonths").value, pot2Multiplier: $("pot2Multiplier").value }) });
+    const loaded = await loadDashboard();
     button.textContent = "Gespeichert ✓";
-    notice(`Zielmodell gespeichert: ${money(dashboard.targetModel?.monthlyNeed || 0)} / Monat · ${num(dashboard.targetModel?.targetMonths || 0, 0)} Monate · Topf 2 ${num(dashboard.targetModel?.pot2Multiplier || 0, 1)}×.`);
+    notice(`Zielmodell gespeichert: ${money(saved.monthlyNeed)} / Monat · ${num(saved.targetMonths, 0)} Monate · Topf 2 ${num(saved.pot2Multiplier, 1)}×.${loaded && !dashboard?.offline ? "" : " Dashboard nicht aktuell; Parqet-Daten nicht verfügbar."}`, !loaded || !!dashboard?.offline);
     setTimeout(() => { button.textContent = originalText; button.disabled = false; }, 1400);
   } catch (e) { button.textContent = originalText; button.disabled = false; notice(e.message, true); }
 });
@@ -1020,11 +1050,12 @@ $("saveTargetSettingsBtn").addEventListener("click", async () => {
 $("saveFirefishSettingsBtn").addEventListener("click", async () => {
   const button = $("saveFirefishSettingsBtn");
   const originalText = "Parameter speichern";
+  if (!dashboard?.settings || ["firefishBorrowPercent", "firefishReservePercent", "firefishTargetLtv"].some(id => $(id).value.trim() === "")) return notice("Firefish-Einstellungen fehlen. Speichern nicht möglich.", true);
   try {
     button.disabled = true;
     button.textContent = "Speichere …";
 
-    await api("/api/settings/firefish", {
+    const saved = await api("/api/settings/firefish", {
       method: "POST",
       body: JSON.stringify({
         borrowPercent: $("firefishBorrowPercent").value,
@@ -1033,10 +1064,10 @@ $("saveFirefishSettingsBtn").addEventListener("click", async () => {
       })
     });
 
-    await loadDashboard();
+    const loaded = await loadDashboard();
 
     button.textContent = "Gespeichert ✓";
-    notice(`Firefish-Parameter gespeichert: ${num(dashboard.settings?.firefishBorrowPercent || 0, 1)} % BTC-Anteil · ${num(dashboard.settings?.firefishReservePercent ?? 0, 1)} % Reserve · ${num(dashboard.settings?.firefishTargetLtv || 0, 1)} % Ziel-LTV.`);
+    notice(`Firefish-Parameter gespeichert: ${num(saved.firefishBorrowPercent, 1)} % BTC-Anteil · ${num(saved.firefishReservePercent, 1)} % Reserve · ${num(saved.firefishTargetLtv, 1)} % Ziel-LTV.${loaded && !dashboard?.offline ? "" : " Dashboard nicht aktuell; Parqet-Daten nicht verfügbar."}`, !loaded || !!dashboard?.offline);
 
     setTimeout(() => {
       button.textContent = originalText;

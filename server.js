@@ -720,7 +720,7 @@ app.get("/api/dashboard", async (req, res, next) => {
         const type = c.type || "revolving";
         const source = c.source || "manual";
         const inputCurrency = ["EUR", "USD", "USDT"].includes(c.currency) ? c.currency : "EUR";
-        const amount = Math.abs(safeNumber(c.activeAmount ?? c.used));
+        const amount = source === "parqet" ? null : Math.abs(safeNumber(c.activeAmount ?? c.used));
         return {
           ...c,
           type,
@@ -746,7 +746,9 @@ app.get("/api/dashboard", async (req, res, next) => {
       }
       const revolvingCredits = credits.filter(c => c.type === "revolving");
       const firefishCredits = credits.filter(c => c.type === "firefish");
-      const creditsUsed = revolvingCredits.reduce((sum, c) => sum + (c.activeAmountEur ?? 0), 0);
+      const creditsUsed = revolvingCredits.some(c => c.activeAmountEur == null)
+        ? null
+        : revolvingCredits.reduce((sum, c) => sum + c.activeAmountEur, 0);
       const creditsLimit = revolvingCredits.reduce((sum, c) => sum + (c.currency === "EUR" ? c.limit : 0), 0);
       const firefishActive = firefishCredits
         .filter(c => String(c.status || "ACTIVE").toUpperCase() === "ACTIVE")
@@ -811,7 +813,7 @@ app.get("/api/dashboard", async (req, res, next) => {
           futuresEffectiveLeverage,
           creditsUsed,
           creditsLimit,
-          creditsAvailable: Math.max(0, creditsLimit - creditsUsed),
+          creditsAvailable: creditsUsed == null ? null : Math.max(0, creditsLimit - creditsUsed),
           firefishActive,
           firefishPlanned,
           bitcoinTotalValue: 0,
@@ -827,7 +829,7 @@ app.get("/api/dashboard", async (req, res, next) => {
           firefishTotalLimit: 0,
           firefishAvailable: 0,
           firefishAvailableAfterPlanning: 0,
-          freeCreditLiquidity: Math.max(0, creditsLimit - creditsUsed)
+          freeCreditLiquidity: creditsUsed == null ? null : Math.max(0, creditsLimit - creditsUsed)
         }
       });
     }
