@@ -53,6 +53,10 @@ const DATA_DIR = resolveUserDataDir();
 const STATE_FILE = path.join(DATA_DIR, "state.json");
 const TOKEN_FILE = path.join(DATA_DIR, "tokens.json");
 const FX_FILE = path.join(DATA_DIR, "fx.json");
+const RATE_LIMIT_FILE = path.join(DATA_DIR, "parqet-rate-limit.json");
+const DEFAULT_RATE_LIMIT_SECONDS = 600;
+let parqetBlockedUntil = 0;
+let parqetRequestQueue = Promise.resolve();
 const LEGACY_DATA_DIR = path.join(__dirname, ".data");
 const ECB_FX_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml";
 
@@ -313,9 +317,68 @@ async function clearTokens() {
   try { await fs.unlink(TOKEN_FILE); } catch (err) { if (err.code !== "ENOENT") throw err; }
 }
 
+// Serialize Parqet requests so queued calls cannot bypass a newly received 429.
+function rateLimitError() {
+  const seconds = Math.max(1, Math.ceil((parqetBlockedUntil - Date.now()) / 1000));
+  const err = new Error(`Parqet API 429: Rate limit exceeded. Try again in ${seconds} seconds.`);
+  err.status = 429;
+  err.code = "PARQET_RATE_LIMIT";
+  err.retryAfter = seconds;
+  return err;
+}
+
+function retryDelaySeconds(header, body, now = Date.now()) {
+  if (header != null && header.trim() !== "") {
+    if (/^\d+$/.test(header.trim())) {
+      const seconds = Number(header);
+      if (Number.isSafeInteger(seconds) && seconds <= (Number.MAX_SAFE_INTEGER - now) / 1000) return Math.max(1, seconds);
+    } else {
+      const date = Date.parse(header);
+      if (Number.isFinite(date)) return Math.max(1, Math.ceil((date - now) / 1000));
+    }
+  }
+  const match = body.match(/try again in\s+(\d+)\s+seconds?/i);
+  const seconds = match ? Number(match[1]) : DEFAULT_RATE_LIMIT_SECONDS;
+  return Number.isSafeInteger(seconds) && seconds <= (Number.MAX_SAFE_INTEGER - now) / 1000
+    ? Math.max(1, seconds) : DEFAULT_RATE_LIMIT_SECONDS;
+}
+
+async function restoreParqetRateLimit() {
+  try {
+    const saved = await readJson(RATE_LIMIT_FILE, null);
+    if (Number.isSafeInteger(saved?.blockedUntil) && saved.blockedUntil > Date.now()) {
+      parqetBlockedUntil = saved.blockedUntil;
+    }
+  } catch (err) {
+    console.warn("Cannot read Parqet rate limit:", err.message);
+    parqetBlockedUntil = Date.now() + DEFAULT_RATE_LIMIT_SECONDS * 1000;
+  }
+}
+
+function parqetHttpFetch(url, options) {
+  const request = parqetRequestQueue.then(async () => {
+    if (Date.now() < parqetBlockedUntil) throw rateLimitError();
+    const res = await fetch(url, options);
+    if (res.status === 429) {
+      const body = await res.text().catch(() => "");
+      const now = Date.now();
+      parqetBlockedUntil = now + retryDelaySeconds(res.headers.get("Retry-After"), body, now) * 1000;
+      try {
+        await writeJsonAtomic(RATE_LIMIT_FILE, { blockedUntil: parqetBlockedUntil });
+      } catch (err) {
+        console.warn("Cannot persist Parqet rate limit:", err.message);
+      }
+      throw rateLimitError();
+    }
+    return res;
+  });
+  parqetRequestQueue = request.catch(() => {});
+  return request;
+}
+
 async function tokenRequest(params) {
   const body = new URLSearchParams(params);
-  const res = await fetch(TOKEN_URL, {
+  const res = await parqetHttpFetch(TOKEN_URL, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body
@@ -378,12 +441,12 @@ async function parqetFetch(urlPath, options = {}, allowRefresh = true) {
   headers.set("authorization", `Bearer ${tokens.access_token}`);
   if (options.body && !headers.has("content-type")) headers.set("content-type", "application/json");
 
-  let res = await fetch(`${ISSUER}${urlPath}`, { ...options, headers });
+  let res = await parqetHttpFetch(`${ISSUER}${urlPath}`, { ...options, headers });
 
   if (res.status === 401 && allowRefresh && tokens.refresh_token) {
     tokens = await refreshTokens(tokens);
     headers.set("authorization", `Bearer ${tokens.access_token}`);
-    res = await fetch(`${ISSUER}${urlPath}`, { ...options, headers });
+    res = await parqetHttpFetch(`${ISSUER}${urlPath}`, { ...options, headers });
   }
 
   if (!res.ok) {
@@ -1608,6 +1671,7 @@ app.post("/api/config/import", async (req, res) => {
 app.use((err, _req, res, _next) => {
   console.error(err);
   const status = err.status || 500;
+  if (status === 429 && err.retryAfter) res.set("Retry-After", String(err.retryAfter));
   res.status(status).json({
     error: err.message || "Serverfehler",
     code: err.code || null
@@ -1615,6 +1679,7 @@ app.use((err, _req, res, _next) => {
 });
 
 await migrateLegacyData();
+await restoreParqetRateLimit();
 httpServer = app.listen(PORT, "127.0.0.1", () => {
   console.log(`Strategic Liquidity Manager läuft auf ${BASE_URL}`);
   console.log(`Benutzerdaten: ${DATA_DIR}`);
