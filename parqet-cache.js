@@ -69,6 +69,8 @@ export function createParqetCache(file, { warn = console.warn } = {}) {
 export const CACHE_POLICIES = Object.freeze({ LIVE_FIRST: "LIVE_FIRST", CACHE_FIRST: "CACHE_FIRST", CACHE_ONLY: "CACHE_ONLY" });
 
 export function isCacheFallbackError(error) {
+  // Local authorization persistence failures must never trigger cache fallback.
+  if (error?.code === "PARQET_AUTH_PERSISTENCE_FAILURE") return false;
   const status = error?.status;
   return status === 429 || [500, 502, 503, 504].includes(status) ||
     error?.code === "PARQET_NETWORK_ERROR";

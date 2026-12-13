@@ -39,3 +39,31 @@ test("performance TTL and invalid cached data", async () => {
 test("invalid policy and key fail closed", async () => {
   await assert.rejects(setup("INVALID").run()); await assert.rejects(setup(P.CACHE_ONLY,{key:"invalid"}).run());
 });
+
+test("critical authorization persistence failure never falls back", async () => {
+  const failure = Object.assign(
+    new Error("Critical Parqet authorization persistence failure"),
+    {
+      status: 500,
+      code: "PARQET_AUTH_PERSISTENCE_FAILURE"
+    }
+  );
+
+  const staleEntry = { ...entry, fetchedAt: now - 900000 };
+
+  const live = setup(P.LIVE_FIRST, {
+    failure,
+    cached: staleEntry
+  });
+
+  await assert.rejects(live.run(), e => e === failure);
+  assert.deepEqual(live.counts(), [0, 1]);
+
+  const cached = setup(P.CACHE_FIRST, {
+    failure,
+    cached: staleEntry
+  });
+
+  await assert.rejects(cached.run(), e => e === failure);
+  assert.deepEqual(cached.counts(), [1, 1]);
+});

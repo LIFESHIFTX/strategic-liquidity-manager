@@ -5,7 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { getConfig } from "./config.js";
-import { createParqetCache, parqetCacheKey } from "./parqet-cache.js";
+import { createParqetCache, parqetCacheKey, resolveParqetData, CACHE_POLICIES } from "./parqet-cache.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -313,6 +313,8 @@ function withAuthorization(task) {
   return result;
 }
 
+const deniedAuthorizationIds = new Set();
+
 async function getTokens() {
   return withAuthorization(async () => {
     const tokens = await readJson(TOKEN_FILE, null);
@@ -320,6 +322,7 @@ async function getTokens() {
       tokens.authorizationId = crypto.randomUUID();
       await writeJsonAtomic(TOKEN_FILE, tokens);
     }
+    if (deniedAuthorizationIds.has(tokens?.authorizationId)) throw authorizationChanged();
     return tokens;
   });
 }
@@ -339,7 +342,7 @@ async function saveTokens(tokens, expectedId = null, expectedEpoch = null) {
   return withAuthorization(async () => {
     if (expectedId !== null) {
       const current = await readJson(TOKEN_FILE, null);
-      if (current?.authorizationId !== expectedId) throw authorizationChanged();
+      if (current?.authorizationId !== expectedId || deniedAuthorizationIds.has(expectedId)) throw authorizationChanged();
     } else {
       if (expectedEpoch !== authorizationEpoch) throw authorizationChanged();
       authorizationEpoch++;
@@ -357,9 +360,51 @@ async function clearTokens(expectedId = null) {
       const current = await readJson(TOKEN_FILE, null);
       if (current?.authorizationId !== expectedId) return;
     }
+    const current = await readJson(TOKEN_FILE, null);
+    if (current?.authorizationId) deniedAuthorizationIds.add(current.authorizationId);
     authorizationEpoch++;
     oauthStates.clear();
     try { await fs.unlink(TOKEN_FILE); } catch (err) { if (err.code !== "ENOENT") throw err; }
+    await clearCacheSafely();
+  });
+}
+
+// A 403 can concern multiple cached requests. Rotate the cache namespace
+// before deleting files, so even a failed deletion cannot expose old data.
+async function invalidateForbiddenCache(id) {
+  return withAuthorization(async () => {
+    const current = await readJson(TOKEN_FILE, null);
+    if (current?.authorizationId !== id) return;
+    deniedAuthorizationIds.add(id);
+    try {
+      await writeJsonAtomic(TOKEN_FILE, { ...current, authorizationId: crypto.randomUUID() });
+    } catch (rotationError) {
+      console.error("Cannot rotate Parqet authorization:", rotationError.code || rotationError.name);
+      // Already inside authorizationQueue: do not call clearTokens recursively.
+      authorizationEpoch++;
+      oauthStates.clear();
+      let tokensRemoved = false;
+      let cacheRemoved = false;
+      try {
+        await fs.unlink(TOKEN_FILE);
+        tokensRemoved = true;
+      } catch (err) {
+        tokensRemoved = err.code === "ENOENT";
+        if (!tokensRemoved) console.error("Cannot remove Parqet tokens:", err.code || err.name);
+      }
+      try {
+        await parqetCache.clear();
+        cacheRemoved = true;
+      } catch (err) {
+        console.error("Cannot clear Parqet cache:", err.code || err.name);
+      }
+      const failure = new Error(tokensRemoved || cacheRemoved
+        ? "Parqet authorization invalidated; reconnect required."
+        : "Critical Parqet authorization persistence failure; restart is unsafe until credentials or cache are removed.");
+      failure.status = tokensRemoved || cacheRemoved ? 401 : 500;
+      failure.code = tokensRemoved || cacheRemoved ? "PARQET_RECONNECT_REQUIRED" : "PARQET_AUTH_PERSISTENCE_FAILURE";
+      throw failure;
+    }
     await clearCacheSafely();
   });
 }
@@ -372,7 +417,7 @@ async function cacheLiveResponse(tokens, endpoint, options, data, fetchedAt) {
     const key = parqetCacheKey(endpoint, options);
     await withAuthorization(async () => {
       const current = await readJson(TOKEN_FILE, null);
-      if (!current?.access_token || current.authorizationId !== tokens.authorizationId) return;
+      if (!current?.access_token || current.authorizationId !== tokens.authorizationId || deniedAuthorizationIds.has(tokens.authorizationId)) return;
       await parqetCache.put(tokens.authorizationId, key, data, fetchedAt);
     });
   } catch (err) {
@@ -421,7 +466,18 @@ async function restoreParqetRateLimit() {
 function parqetHttpFetch(url, options) {
   const request = parqetRequestQueue.then(async () => {
     if (Date.now() < parqetBlockedUntil) throw rateLimitError();
-    const res = await fetch(url, options);
+    let res;
+    try { res = await fetch(url, options); }
+    catch (err) {
+      const code = err?.cause?.code || err?.code;
+      if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET"].includes(code)) {
+        const network = new Error("Temporary Parqet network failure", { cause: err });
+        network.code = "PARQET_NETWORK_ERROR";
+        network.status = 503;
+        throw network;
+      }
+      throw err;
+    }
     if (res.status === 429) {
       const body = await res.text().catch(() => "");
       const now = Date.now();
@@ -491,8 +547,9 @@ async function refreshTokens(tokens) {
   }
 }
 
-async function parqetFetch(urlPath, options = {}, allowRefresh = true) {
+async function parqetFetchLive(urlPath, options = {}, allowRefresh = true, expectedId = null) {
   let tokens = await getTokens();
+  if (expectedId !== null && tokens?.authorizationId !== expectedId) throw authorizationChanged();
   if (!tokens?.access_token) {
     const err = new Error("NOT_CONNECTED");
     err.status = 401;
@@ -512,14 +569,52 @@ async function parqetFetch(urlPath, options = {}, allowRefresh = true) {
   }
 
   if (!res.ok) {
+    if (res.status === 403) await invalidateForbiddenCache(tokens.authorizationId);
+    if (res.status === 401) await clearTokens(tokens.authorizationId);
     const txt = await res.text();
     const err = new Error(`Parqet API ${res.status}: ${txt.slice(0, 500)}`);
     err.status = res.status;
     throw err;
   }
   const data = await res.json();
-  await cacheLiveResponse(tokens, urlPath, options, data, Date.now());
-  return data;
+  const fetchedAt = Date.now();
+  await cacheLiveResponse(tokens, urlPath, options, data, fetchedAt);
+  const current = await getTokens();
+  if (!current?.access_token || current.authorizationId !== tokens.authorizationId) throw authorizationChanged();
+  return { data, fetchedAt };
+}
+
+async function parqetFetch(urlPath, options = {}, allowRefresh = true) {
+  return (await parqetFetchLive(urlPath, options, allowRefresh)).data;
+}
+
+async function parqetFetchWithPolicy(urlPath, options = {}, policy = CACHE_POLICIES.LIVE_FIRST) {
+  const tokens = await getTokens();
+  if (!tokens?.access_token) throw authorizationChanged();
+  const id = tokens.authorizationId;
+  const key = parqetCacheKey(urlPath, options);
+  const assertCurrent = async () => {
+    const current = await getTokens();
+    if (!current?.access_token || current.authorizationId !== id) throw authorizationChanged();
+  };
+  try {
+    const result = await resolveParqetData({
+      policy, key,
+      readCache: async () => {
+        await assertCurrent();
+        const entry = await parqetCache.get(id, key);
+        await assertCurrent();
+        return entry;
+      },
+      fetchLive: () => parqetFetchLive(urlPath, options, true, id)
+    });
+    await assertCurrent();
+    return result;
+  } catch (err) {
+    // Preserve explicit denial and reconnect errors after invalidation.
+    if (err?.status !== 401 && err?.status !== 403 && err?.code !== "PARQET_AUTH_PERSISTENCE_FAILURE") await assertCurrent();
+    throw err;
+  }
 }
 
 function holdingName(h) {
