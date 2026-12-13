@@ -22,7 +22,7 @@ if (!clientId) {
 await fs.rm(releaseRoot, { recursive: true, force: true });
 await fs.mkdir(appDir, { recursive: true });
 await fs.mkdir(runtimeDir, { recursive: true });
-for (const rel of ["server.js", "config.js", "package.json", "package-lock.json", "public"]) {
+for (const rel of ["server.js", "parqet-cache.js", "config.js", "package.json", "package-lock.json", "public"]) {
   await fs.cp(path.join(root, rel), path.join(appDir, rel), { recursive: true });
 }
 await fs.writeFile(path.join(appDir, "release-config.js"),

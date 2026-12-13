@@ -5,6 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { getConfig } from "./config.js";
+import { createParqetCache, parqetCacheKey } from "./parqet-cache.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -52,6 +53,9 @@ function resolveUserDataDir() {
 const DATA_DIR = resolveUserDataDir();
 const STATE_FILE = path.join(DATA_DIR, "state.json");
 const TOKEN_FILE = path.join(DATA_DIR, "tokens.json");
+const parqetCache = createParqetCache(path.join(DATA_DIR, "parqet-cache.json"));
+let authorizationQueue = Promise.resolve();
+let authorizationEpoch = 0;
 const FX_FILE = path.join(DATA_DIR, "fx.json");
 const RATE_LIMIT_FILE = path.join(DATA_DIR, "parqet-rate-limit.json");
 const DEFAULT_RATE_LIMIT_SECONDS = 600;
@@ -302,19 +306,78 @@ async function saveState(state) {
   await writeJsonAtomic(STATE_FILE, store);
 }
 
-async function getTokens() {
-  return readJson(TOKEN_FILE, null);
+// Serialize credential changes and cache writes within this server process.
+function withAuthorization(task) {
+  const result = authorizationQueue.then(task);
+  authorizationQueue = result.catch(() => {});
+  return result;
 }
 
-async function saveTokens(tokens) {
-  await writeJsonAtomic(TOKEN_FILE, {
-    ...tokens,
-    saved_at: Date.now()
+async function getTokens() {
+  return withAuthorization(async () => {
+    const tokens = await readJson(TOKEN_FILE, null);
+    if (tokens?.access_token && !tokens.authorizationId) {
+      tokens.authorizationId = crypto.randomUUID();
+      await writeJsonAtomic(TOKEN_FILE, tokens);
+    }
+    return tokens;
   });
 }
 
-async function clearTokens() {
-  try { await fs.unlink(TOKEN_FILE); } catch (err) { if (err.code !== "ENOENT") throw err; }
+function authorizationChanged() {
+  const err = new Error("Parqet authorization changed. Please retry.");
+  err.status = 401;
+  return err;
+}
+
+async function clearCacheSafely() {
+  try { await parqetCache.clear(); }
+  catch (err) { console.warn("Cannot clear Parqet cache:", err.code || err.name); }
+}
+
+async function saveTokens(tokens, expectedId = null, expectedEpoch = null) {
+  return withAuthorization(async () => {
+    if (expectedId !== null) {
+      const current = await readJson(TOKEN_FILE, null);
+      if (current?.authorizationId !== expectedId) throw authorizationChanged();
+    } else {
+      if (expectedEpoch !== authorizationEpoch) throw authorizationChanged();
+      authorizationEpoch++;
+      await clearCacheSafely();
+    }
+    const saved = { ...tokens, authorizationId: expectedId ?? crypto.randomUUID(), saved_at: Date.now() };
+    await writeJsonAtomic(TOKEN_FILE, saved);
+    return saved;
+  });
+}
+
+async function clearTokens(expectedId = null) {
+  return withAuthorization(async () => {
+    if (expectedId !== null) {
+      const current = await readJson(TOKEN_FILE, null);
+      if (current?.authorizationId !== expectedId) return;
+    }
+    authorizationEpoch++;
+    oauthStates.clear();
+    try { await fs.unlink(TOKEN_FILE); } catch (err) { if (err.code !== "ENOENT") throw err; }
+    await clearCacheSafely();
+  });
+}
+
+async function cacheLiveResponse(tokens, endpoint, options, data, fetchedAt) {
+  // Only cache response shapes consumed by the application; deeper validation follows.
+  if (!(endpoint === "/portfolios" && Array.isArray(data?.items)) &&
+      !(endpoint === "/performance" && Array.isArray(data?.holdings))) return;
+  try {
+    const key = parqetCacheKey(endpoint, options);
+    await withAuthorization(async () => {
+      const current = await readJson(TOKEN_FILE, null);
+      if (!current?.access_token || current.authorizationId !== tokens.authorizationId) return;
+      await parqetCache.put(tokens.authorizationId, key, data, fetchedAt);
+    });
+  } catch (err) {
+    console.warn("Cannot write Parqet cache:", err.code || err.name);
+  }
 }
 
 // Serialize Parqet requests so queued calls cannot bypass a newly received 429.
@@ -395,7 +458,7 @@ async function tokenRequest(params) {
 
 async function refreshTokens(tokens) {
   if (!tokens?.refresh_token) {
-    await clearTokens();
+    await clearTokens(tokens?.authorizationId);
     const err = new Error("Parqet-Verbindung ist nicht mehr gültig. Bitte neu verbinden.");
     err.status = 401;
     err.code = "PARQET_RECONNECT_REQUIRED";
@@ -413,13 +476,12 @@ async function refreshTokens(tokens) {
       ...fresh,
       refresh_token: fresh.refresh_token || tokens.refresh_token
     };
-    await saveTokens(merged);
-    return merged;
+    return await saveTokens(merged, tokens.authorizationId);
   } catch (err) {
     // A revoked/expired refresh token is no longer useful. Remove only the local
     // OAuth credentials; profiles, assignments, futures and credits stay intact.
     if (err?.code === "OAUTH_TOKEN_ERROR" && [400, 401].includes(Number(err.status))) {
-      await clearTokens();
+      await clearTokens(tokens.authorizationId);
       const reconnect = new Error("Parqet-Verbindung ist nicht mehr gültig. Bitte neu verbinden.");
       reconnect.status = 401;
       reconnect.code = "PARQET_RECONNECT_REQUIRED";
@@ -455,7 +517,9 @@ async function parqetFetch(urlPath, options = {}, allowRefresh = true) {
     err.status = res.status;
     throw err;
   }
-  return res.json();
+  const data = await res.json();
+  await cacheLiveResponse(tokens, urlPath, options, data, Date.now());
+  return data;
 }
 
 function holdingName(h) {
@@ -602,7 +666,7 @@ app.get("/auth/parqet", async (_req, res) => {
 
   const state = randomUrlSafe(24);
   const verifier = randomUrlSafe(48);
-  oauthStates.set(state, { verifier, createdAt: Date.now() });
+  oauthStates.set(state, { verifier, createdAt: Date.now(), epoch: authorizationEpoch });
 
   const u = new URL(AUTHORIZE_URL);
   u.searchParams.set("client_id", CLIENT_ID);
@@ -637,7 +701,7 @@ app.get("/oauth/callback", async (req, res) => {
       code_verifier: pending.verifier
     });
     oauthStates.delete(state);
-    await saveTokens(tokens);
+    await saveTokens(tokens, null, pending.epoch);
     res.redirect("/?connected=1");
   } catch (err) {
     console.error(err);
