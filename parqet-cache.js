@@ -65,3 +65,42 @@ export function createParqetCache(file, { warn = console.warn } = {}) {
     clear() { return serial(() => fs.rm(file, { force: true })); }
   };
 }
+
+export const CACHE_POLICIES = Object.freeze({ LIVE_FIRST: "LIVE_FIRST", CACHE_FIRST: "CACHE_FIRST", CACHE_ONLY: "CACHE_ONLY" });
+
+export function isCacheFallbackError(error) {
+  const status = error?.status;
+  return status === 429 || [500, 502, 503, 504].includes(status) ||
+    error?.code === "PARQET_NETWORK_ERROR";
+}
+
+// Dependency-injected policy engine. Authorization must be checked by the caller
+// before returning any result, including after an asynchronous cache read.
+export async function resolveParqetData({ policy, key, readCache, fetchLive, now = Date.now }) {
+  if (!Object.values(CACHE_POLICIES).includes(policy)) throw new Error("Invalid cache policy");
+  if (!/^(portfolios|performance:[a-f0-9]{64})$/.test(key)) throw new Error("Invalid cache key");
+  const ttl = key === "portfolios" ? 900000 : 300000;
+  const validData = data => key === "portfolios" ? Array.isArray(data?.items) : Array.isArray(data?.holdings);
+  const result = (entry, source) => ({ data: entry.data, source, fetchedAt: entry.fetchedAt,
+    stale: source === "CACHED" && now() - entry.fetchedAt >= ttl });
+  async function cached() {
+    const entry = await readCache();
+    return entry && validData(entry.data) && Number.isSafeInteger(entry.fetchedAt) &&
+      entry.fetchedAt > 0 && entry.fetchedAt <= now() ? result(entry, "CACHED") : null;
+  }
+  if (policy !== CACHE_POLICIES.LIVE_FIRST) {
+    const hit = await cached();
+    if (policy === CACHE_POLICIES.CACHE_ONLY || (hit && !hit.stale)) return hit;
+  }
+  try {
+    const entry = await fetchLive();
+    if (!entry || !validData(entry.data) || !Number.isSafeInteger(entry.fetchedAt) ||
+        entry.fetchedAt <= 0 || entry.fetchedAt > now()) throw new Error("Invalid live response");
+    return result(entry, "LIVE");
+  } catch (error) {
+    if (!isCacheFallbackError(error)) throw error;
+    const hit = await cached();
+    if (hit) return hit;
+    throw error;
+  }
+}
