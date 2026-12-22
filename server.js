@@ -588,10 +588,11 @@ async function parqetFetch(urlPath, options = {}, allowRefresh = true) {
   return (await parqetFetchLive(urlPath, options, allowRefresh)).data;
 }
 
-async function parqetFetchWithPolicy(urlPath, options = {}, policy = CACHE_POLICIES.LIVE_FIRST) {
+async function parqetFetchWithPolicy(urlPath, options = {}, policy = CACHE_POLICIES.LIVE_FIRST, expectedId = null) {
   const tokens = await getTokens();
   if (!tokens?.access_token) throw authorizationChanged();
   const id = tokens.authorizationId;
+  if (expectedId !== null && id !== expectedId) throw authorizationChanged();
   const key = parqetCacheKey(urlPath, options);
   const assertCurrent = async () => {
     const current = await getTokens();
@@ -1056,7 +1057,29 @@ app.get("/api/dashboard", async (req, res, next) => {
       });
     }
 
-    const perf = await parqetFetch("/performance", {
+    // Explicit diagnostic opt-in only; the normal UI must not consume cached
+    // financial valuations until the valuation and presentation layers are ready.
+    const cacheDiagnostic = process.env.SLM_DASHBOARD_CACHE_TEST === "1" && req.query.cacheTest === "1";
+    const authorizationId = tokens.authorizationId;
+    const dataSources = [];
+    const assertDashboardAuthorization = async () => {
+      const current = await getTokens();
+      if (!current?.access_token || current.authorizationId !== authorizationId) throw authorizationChanged();
+    };
+    const dashboardFetch = async (label, endpoint, options = {}) => {
+      if (!cacheDiagnostic) return parqetFetch(endpoint, options);
+      const result = await parqetFetchWithPolicy(endpoint, options, CACHE_POLICIES.LIVE_FIRST, authorizationId);
+      if (!result) {
+        const err = new Error("Dashboard data unavailable: " + label);
+        err.status = 503;
+        err.code = "PARQET_DASHBOARD_DATA_UNAVAILABLE";
+        throw err;
+      }
+      dataSources.push({ label, source: result.source, fetchedAt: result.fetchedAt, stale: result.stale });
+      return result.data;
+    };
+
+    const perf = await dashboardFetch("selectedPerformance", "/performance", {
       method: "POST",
       body: JSON.stringify({
         portfolioIds,
@@ -1111,12 +1134,12 @@ app.get("/api/dashboard", async (req, res, next) => {
     bucketTotals["1"] += futuresEquity;
 
     // Credit records created before v0.3 remain valid as manual revolving credits.
-    const portfolioData = await parqetFetch("/portfolios");
+    const portfolioData = await dashboardFetch("portfolios", "/portfolios");
     const portfolioNames = new Map((portfolioData.items || []).map(p => [p.id, p.name]));
     const creditSources = new Map();
     for (const c of state.credits.filter(c => c.source === "parqet" && c.portfolioId && c.holdingId)) {
       if (!creditSources.has(c.portfolioId)) {
-        const creditPerf = await parqetFetch("/performance", {
+        const creditPerf = await dashboardFetch("creditPerformance:" + c.portfolioId, "/performance", {
           method: "POST",
           body: JSON.stringify({
             portfolioIds: [c.portfolioId],
@@ -1126,6 +1149,17 @@ app.get("/api/dashboard", async (req, res, next) => {
         });
         creditSources.set(c.portfolioId, creditPerf.holdings || []);
       }
+    }
+
+    if (cacheDiagnostic) {
+      // Do not expose financial figures from this experimental path yet.
+      await assertDashboardAuthorization();
+      const cachedCount = dataSources.filter(item => item.source === "CACHED").length;
+      return res.json({
+        diagnostic: true,
+        source: cachedCount === 0 ? "LIVE" : cachedCount === dataSources.length ? "CACHED" : "MIXED",
+        dataSources
+      });
     }
 
     const credits = state.credits.map(c => {
