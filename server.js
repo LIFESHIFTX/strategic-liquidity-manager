@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { getConfig } from "./config.js";
 import { createParqetCache, parqetCacheKey, resolveParqetData, CACHE_POLICIES } from "./parqet-cache.js";
 import { calculateAssetValuation } from "./asset-valuation.js";
+import { calculateRevolvingCreditValuation } from "./credit-valuation.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -1140,7 +1141,7 @@ app.get("/api/dashboard", async (req, res, next) => {
     const portfolioData = await dashboardFetch("portfolios", "/portfolios");
     const portfolioNames = new Map((portfolioData.items || []).map(p => [p.id, p.name]));
     const creditSources = new Map();
-    for (const c of state.credits.filter(c => c.source === "parqet" && c.portfolioId && c.holdingId)) {
+    for (const c of state.credits.filter(c => c?.source === "parqet" && c.portfolioId && c.holdingId)) {
       if (!creditSources.has(c.portfolioId)) {
         const creditPerf = await dashboardFetch("creditPerformance:" + c.portfolioId, "/performance", {
           method: "POST",
@@ -1150,7 +1151,7 @@ app.get("/api/dashboard", async (req, res, next) => {
             currency: CURRENCY
           })
         });
-        creditSources.set(c.portfolioId, creditPerf.holdings || []);
+        creditSources.set(c.portfolioId, cacheDiagnostic ? creditPerf.holdings : (creditPerf.holdings || []));
       }
     }
 
@@ -1161,6 +1162,14 @@ app.get("/api/dashboard", async (req, res, next) => {
         holdings: perf.holdings, assignments: state.assignments,
         futures: state.futures, currency: CURRENCY, fx
       }) : null;
+      if (valuation) {
+        const creditValuation = calculateRevolvingCreditValuation({
+          credits: state.credits, creditSources, currency: CURRENCY, fx
+        });
+        valuation.creditInventoryAvailable = creditValuation.inventoryAvailable;
+        valuation.revolvingCredits = creditValuation.credits;
+        Object.assign(valuation.totals, creditValuation.totals);
+      }
       await assertDashboardAuthorization();
       const cachedCount = dataSources.filter(item => item.source === "CACHED").length;
       return res.json({
