@@ -6,6 +6,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { getConfig } from "./config.js";
 import { createParqetCache, parqetCacheKey, resolveParqetData, CACHE_POLICIES } from "./parqet-cache.js";
+import { calculateAssetValuation } from "./asset-valuation.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -1060,6 +1061,7 @@ app.get("/api/dashboard", async (req, res, next) => {
     // Explicit diagnostic opt-in only; the normal UI must not consume cached
     // financial valuations until the valuation and presentation layers are ready.
     const cacheDiagnostic = process.env.SLM_DASHBOARD_CACHE_TEST === "1" && req.query.cacheTest === "1";
+    const valuationDiagnostic = cacheDiagnostic && req.query.valuationTest === "1";
     const authorizationId = tokens.authorizationId;
     const dataSources = [];
     const assertDashboardAuthorization = async () => {
@@ -1088,7 +1090,8 @@ app.get("/api/dashboard", async (req, res, next) => {
       })
     });
 
-    const holdings = (perf.holdings || [])
+    // The diagnostic response uses raw inputs, not defaulted legacy figures.
+    const holdings = cacheDiagnostic ? [] : (perf.holdings || [])
       .filter(h => !h.position?.isSold)
       .map(h => ({
         id: h.id,
@@ -1113,7 +1116,7 @@ app.get("/api/dashboard", async (req, res, next) => {
 
     const needsUsdFx = true; // Also needed for BTC/USD display.
     const fx = needsUsdFx ? await getEurUsdRate() : { eurUsd: null, date: null, source: "ECB", stale: false };
-    const futures = state.futures.map(f => {
+    const futures = cacheDiagnostic ? [] : state.futures.map(f => {
       const inputCurrency = ["EUR", "USD", "USDT"].includes(f.currency) ? f.currency : "EUR";
       const leverage = safeNumber(f.leverage) > 0
         ? safeNumber(f.leverage)
@@ -1152,13 +1155,19 @@ app.get("/api/dashboard", async (req, res, next) => {
     }
 
     if (cacheDiagnostic) {
-      // Do not expose financial figures from this experimental path yet.
+      // The original cache diagnostic still returns only source metadata.
+      // Financial diagnostics require a second explicit opt-in and use raw inputs.
+      const valuation = valuationDiagnostic ? calculateAssetValuation({
+        holdings: perf.holdings, assignments: state.assignments,
+        futures: state.futures, currency: CURRENCY, fx
+      }) : null;
       await assertDashboardAuthorization();
       const cachedCount = dataSources.filter(item => item.source === "CACHED").length;
       return res.json({
         diagnostic: true,
         source: cachedCount === 0 ? "LIVE" : cachedCount === dataSources.length ? "CACHED" : "MIXED",
-        dataSources
+        dataSources,
+        ...(valuationDiagnostic ? { valuation } : {})
       });
     }
 
